@@ -1,11 +1,35 @@
 /**
- * AsyncStorage service — all persistence lives here.
- * Keys are namespaced to avoid collisions.
+ * CampuSync storage service.
+ *
+ * Migrated to Firebase:
+ * - User profiles: Cloud Firestore
+ * - Authentication/passwords: Firebase Authentication
+ *
+ * Temporarily retained in AsyncStorage:
+ * - Events
+ * - Registrations
+ * - Wallets
+ * - Transactions
+ * - Seed status
  */
+
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  query,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from "firebase/firestore";
+
+import { db } from "@/services/firebase";
 
 const KEYS = {
-  USERS: "bme_users",
   EVENTS: "bme_events",
   REGISTRATIONS: "bme_registrations",
   WALLETS: "bme_wallets",
@@ -14,16 +38,24 @@ const KEYS = {
   SEEDED: "bme_seeded",
 };
 
+const USERS_COLLECTION = "users";
+
 export type UserRole = "student" | "admin";
 
 export interface User {
   id: string;
   fullName: string;
   email: string;
-  password: string;
   role: UserRole;
   stream: string;
   createdAt: string;
+
+  /*
+   * Kept temporarily as an optional field so old seedData.ts files
+   * that contain passwords do not immediately produce TypeScript errors.
+   * New Firestore records never store this field.
+   */
+  password?: string;
 }
 
 export interface Event {
@@ -62,86 +94,350 @@ export interface Transaction {
   timestamp: string;
 }
 
-function genId(): string {
-  return Date.now().toString() + Math.random().toString(36).substr(2, 9);
+function generateId(): string {
+  return (
+    Date.now().toString() +
+    Math.random().toString(36).slice(2, 11)
+  );
 }
 
-function normalizeEvent(event: any): Event {
+function normaliseEvent(event: Partial<Event>): Event {
   return {
-    ...event,
+    id: event.id ?? generateId(),
+    title: event.title ?? "",
+    description: event.description ?? "",
+    date: event.date ?? new Date().toISOString(),
+    fee:
+      typeof event.fee === "number"
+        ? event.fee
+        : 0,
+    stream: event.stream ?? "",
+    createdBy: event.createdBy ?? "",
+    createdAt:
+      event.createdAt ?? new Date().toISOString(),
     maxRegistrations:
-      typeof event.maxRegistrations === "number" && event.maxRegistrations > 0
+      typeof event.maxRegistrations === "number" &&
+      event.maxRegistrations > 0
         ? event.maxRegistrations
         : 30,
   };
 }
 
-async function getList<T>(key: string): Promise<T[]> {
-  const raw = await AsyncStorage.getItem(key);
-  return raw ? JSON.parse(raw) : [];
-}
-
-async function setList<T>(key: string, data: T[]): Promise<void> {
-  await AsyncStorage.setItem(key, JSON.stringify(data));
-}
-
-export async function isSeeded(): Promise<boolean> {
-  const val = await AsyncStorage.getItem(KEYS.SEEDED);
-  return val === "true";
-}
-
-export async function markSeeded(): Promise<void> {
-  await AsyncStorage.setItem(KEYS.SEEDED, "true");
-}
-
-export async function getUsers(): Promise<User[]> {
-  return getList<User>(KEYS.USERS);
-}
-
-export async function createUser(
-  data: Omit<User, "id" | "createdAt">
-): Promise<User> {
-  const users = await getUsers();
-  const user: User = {
-    ...data,
-    id: genId(),
-    createdAt: new Date().toISOString(),
+function normaliseUser(
+  id: string,
+  data: Partial<User>
+): User {
+  return {
+    id,
+    fullName: data.fullName ?? "",
+    email: data.email ?? "",
+    role:
+      data.role === "admin"
+        ? "admin"
+        : "student",
+    stream: data.stream ?? "",
+    createdAt:
+      data.createdAt ?? new Date().toISOString(),
   };
-  await setList(KEYS.USERS, [...users, user]);
-  return user;
 }
 
-export async function findUserByEmail(email: string): Promise<User | undefined> {
-  const users = await getUsers();
-  return users.find((u) => u.email.toLowerCase() === email.toLowerCase());
-}
+async function getList<T>(
+  key: string
+): Promise<T[]> {
+  const rawValue = await AsyncStorage.getItem(key);
 
-export async function updateUser(id: string, updates: Partial<User>): Promise<void> {
-  const users = await getUsers();
-  const updated = users.map((u) => (u.id === id ? { ...u, ...updates } : u));
-  await setList(KEYS.USERS, updated);
-}
+  if (!rawValue) {
+    return [];
+  }
 
-export async function seedUsers(list: User[]): Promise<void> {
-  await setList(KEYS.USERS, list);
-}
+  try {
+    const parsed = JSON.parse(rawValue);
 
-export async function getCurrentUser(): Promise<User | null> {
-  const raw = await AsyncStorage.getItem(KEYS.CURRENT_USER);
-  return raw ? JSON.parse(raw) : null;
-}
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (error) {
+    console.error(
+      `[Storage] Failed to parse ${key}:`,
+      error
+    );
 
-export async function setCurrentUser(user: User | null): Promise<void> {
-  if (user) {
-    await AsyncStorage.setItem(KEYS.CURRENT_USER, JSON.stringify(user));
-  } else {
-    await AsyncStorage.removeItem(KEYS.CURRENT_USER);
+    return [];
   }
 }
 
+async function setList<T>(
+  key: string,
+  data: T[]
+): Promise<void> {
+  await AsyncStorage.setItem(
+    key,
+    JSON.stringify(data)
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Seed state                                                                  */
+/* -------------------------------------------------------------------------- */
+
+export async function isSeeded(): Promise<boolean> {
+  const value = await AsyncStorage.getItem(
+    KEYS.SEEDED
+  );
+
+  return value === "true";
+}
+
+export async function markSeeded(): Promise<void> {
+  await AsyncStorage.setItem(
+    KEYS.SEEDED,
+    "true"
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Firestore user profiles                                                     */
+/* -------------------------------------------------------------------------- */
+
+export async function getUsers(): Promise<User[]> {
+  const snapshot = await getDocs(
+    collection(db, USERS_COLLECTION)
+  );
+
+  return snapshot.docs
+    .map((userDocument) =>
+      normaliseUser(
+        userDocument.id,
+        userDocument.data() as Partial<User>
+      )
+    )
+    .sort((a, b) =>
+      a.fullName.localeCompare(b.fullName)
+    );
+}
+
+export async function findUserById(
+  id: string
+): Promise<User | null> {
+  if (!id) {
+    return null;
+  }
+
+  const userDocument = await getDoc(
+    doc(db, USERS_COLLECTION, id)
+  );
+
+  if (!userDocument.exists()) {
+    return null;
+  }
+
+  return normaliseUser(
+    userDocument.id,
+    userDocument.data() as Partial<User>
+  );
+}
+
+export async function findUserByEmail(
+  email: string
+): Promise<User | undefined> {
+  const normalisedEmail = email
+    .trim()
+    .toLowerCase();
+
+  const usersQuery = query(
+    collection(db, USERS_COLLECTION),
+    where("email", "==", normalisedEmail)
+  );
+
+  const snapshot = await getDocs(usersQuery);
+  const firstDocument = snapshot.docs[0];
+
+  if (!firstDocument) {
+    return undefined;
+  }
+
+  return normaliseUser(
+    firstDocument.id,
+    firstDocument.data() as Partial<User>
+  );
+}
+
+export async function createUser(
+  data: Omit<User, "id" | "createdAt" | "password">,
+  firebaseUid?: string
+): Promise<User> {
+  const id = firebaseUid ?? generateId();
+
+  const user: User = {
+    id,
+    fullName: data.fullName.trim(),
+    email: data.email.trim().toLowerCase(),
+    role: data.role,
+    stream: data.stream.trim(),
+    createdAt: new Date().toISOString(),
+  };
+
+  await setDoc(
+    doc(db, USERS_COLLECTION, id),
+    {
+      fullName: user.fullName,
+      email: user.email,
+      role: user.role,
+      stream: user.stream,
+      createdAt: user.createdAt,
+    }
+  );
+
+  return user;
+}
+
+export async function updateUser(
+  id: string,
+  updates: Partial<User>
+): Promise<void> {
+  const safeUpdates: Record<string, unknown> = {};
+
+  if (typeof updates.fullName === "string") {
+    safeUpdates.fullName =
+      updates.fullName.trim();
+  }
+
+  if (typeof updates.email === "string") {
+    safeUpdates.email = updates.email
+      .trim()
+      .toLowerCase();
+  }
+
+  if (
+    updates.role === "student" ||
+    updates.role === "admin"
+  ) {
+    safeUpdates.role = updates.role;
+  }
+
+  if (typeof updates.stream === "string") {
+    safeUpdates.stream =
+      updates.stream.trim();
+  }
+
+  /*
+   * Password updates are deliberately ignored here.
+   * Firebase Authentication must be used for password changes.
+   */
+  if (Object.keys(safeUpdates).length === 0) {
+    return;
+  }
+
+  await updateDoc(
+    doc(db, USERS_COLLECTION, id),
+    safeUpdates
+  );
+}
+
+export async function deleteUserProfile(
+  id: string
+): Promise<void> {
+  await deleteDoc(
+    doc(db, USERS_COLLECTION, id)
+  );
+}
+
+/**
+ * Transitional helper for existing seedData.ts code.
+ *
+ * Important:
+ * This creates Firestore profiles only. It does not create matching Firebase
+ * Authentication accounts, because client applications cannot safely create
+ * several Firebase Auth users while keeping the current administrator signed in.
+ *
+ * New users should register through the app's Firebase registration screen.
+ */
+export async function seedUsers(
+  users: User[]
+): Promise<void> {
+  if (users.length === 0) {
+    return;
+  }
+
+  const batch = writeBatch(db);
+
+  for (const user of users) {
+    const id = user.id || generateId();
+
+    batch.set(
+      doc(db, USERS_COLLECTION, id),
+      {
+        fullName: user.fullName.trim(),
+        email: user.email.trim().toLowerCase(),
+        role: user.role,
+        stream: user.stream.trim(),
+        createdAt:
+          user.createdAt ||
+          new Date().toISOString(),
+      },
+      {
+        merge: true,
+      }
+    );
+  }
+
+  await batch.commit();
+}
+
+/*
+ * Legacy functions retained temporarily so older files do not break.
+ * Firebase Authentication is now the actual source of the signed-in session.
+ */
+export async function getCurrentUser(): Promise<User | null> {
+  const rawValue = await AsyncStorage.getItem(
+    KEYS.CURRENT_USER
+  );
+
+  if (!rawValue) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(rawValue) as User;
+  } catch {
+    return null;
+  }
+}
+
+export async function setCurrentUser(
+  user: User | null
+): Promise<void> {
+  if (!user) {
+    await AsyncStorage.removeItem(
+      KEYS.CURRENT_USER
+    );
+
+    return;
+  }
+
+  const safeUser: User = {
+    id: user.id,
+    fullName: user.fullName,
+    email: user.email,
+    role: user.role,
+    stream: user.stream,
+    createdAt: user.createdAt,
+  };
+
+  await AsyncStorage.setItem(
+    KEYS.CURRENT_USER,
+    JSON.stringify(safeUser)
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Events — temporary AsyncStorage implementation                              */
+/* -------------------------------------------------------------------------- */
+
 export async function getEvents(): Promise<Event[]> {
-  const events = await getList<any>(KEYS.EVENTS);
-  return events.map(normalizeEvent);
+  const events = await getList<Partial<Event>>(
+    KEYS.EVENTS
+  );
+
+  return events.map(normaliseEvent);
 }
 
 export async function createEvent(
@@ -151,73 +447,138 @@ export async function createEvent(
 
   const event: Event = {
     ...data,
-    maxRegistrations: data.maxRegistrations || 30,
-    id: genId(),
+    id: generateId(),
+    maxRegistrations:
+      data.maxRegistrations > 0
+        ? data.maxRegistrations
+        : 30,
     createdAt: new Date().toISOString(),
   };
 
-  await setList(KEYS.EVENTS, [...events, event]);
+  await setList(
+    KEYS.EVENTS,
+    [...events, event]
+  );
+
   return event;
 }
 
-export async function updateEvent(id: string, updates: Partial<Event>): Promise<void> {
+export async function updateEvent(
+  id: string,
+  updates: Partial<Event>
+): Promise<void> {
   const events = await getEvents();
 
-  const updated = events.map((e) =>
-    e.id === id
-      ? normalizeEvent({ ...e, ...updates })
-      : e
+  const updatedEvents = events.map((event) =>
+    event.id === id
+      ? normaliseEvent({
+          ...event,
+          ...updates,
+          id: event.id,
+        })
+      : event
   );
 
-  await setList(KEYS.EVENTS, updated);
+  await setList(
+    KEYS.EVENTS,
+    updatedEvents
+  );
 }
 
-export async function deleteEvent(id: string): Promise<void> {
+export async function deleteEvent(
+  id: string
+): Promise<void> {
   const events = await getEvents();
-  await setList(KEYS.EVENTS, events.filter((e) => e.id !== id));
+
+  await setList(
+    KEYS.EVENTS,
+    events.filter((event) => event.id !== id)
+  );
 }
 
-export async function seedEvents(list: Event[]): Promise<void> {
-  const normalized = list.map(normalizeEvent);
-  await setList(KEYS.EVENTS, normalized);
+export async function seedEvents(
+  events: Event[]
+): Promise<void> {
+  await setList(
+    KEYS.EVENTS,
+    events.map(normaliseEvent)
+  );
 }
 
-export async function getRegistrations(): Promise<Registration[]> {
-  return getList<Registration>(KEYS.REGISTRATIONS);
+/* -------------------------------------------------------------------------- */
+/* Registrations — temporary AsyncStorage implementation                       */
+/* -------------------------------------------------------------------------- */
+
+export async function getRegistrations(): Promise<
+  Registration[]
+> {
+  return getList<Registration>(
+    KEYS.REGISTRATIONS
+  );
 }
 
 export async function createRegistration(
-  data: Omit<Registration, "id" | "registrationDate">
+  data: Omit<
+    Registration,
+    "id" | "registrationDate"
+  >
 ): Promise<Registration> {
-  const regs = await getRegistrations();
+  const registrations =
+    await getRegistrations();
 
-  const reg: Registration = {
+  const registration: Registration = {
     ...data,
-    id: genId(),
-    registrationDate: new Date().toISOString(),
+    id: generateId(),
+    registrationDate:
+      new Date().toISOString(),
   };
 
-  await setList(KEYS.REGISTRATIONS, [...regs, reg]);
-  return reg;
+  await setList(
+    KEYS.REGISTRATIONS,
+    [...registrations, registration]
+  );
+
+  return registration;
 }
 
-export async function getWallet(userId: string): Promise<Wallet> {
-  const wallets = await getList<Wallet>(KEYS.WALLETS);
-  const existing = wallets.find((w) => w.userId === userId);
-  return existing ?? {
-    userId,
-    balance: 0,
-    totalAdded: 0,
-    totalSpent: 0,
-  };
+/* -------------------------------------------------------------------------- */
+/* Wallets — temporary AsyncStorage implementation                             */
+/* -------------------------------------------------------------------------- */
+
+export async function getWallet(
+  userId: string
+): Promise<Wallet> {
+  const wallets = await getList<Wallet>(
+    KEYS.WALLETS
+  );
+
+  const existingWallet = wallets.find(
+    (wallet) => wallet.userId === userId
+  );
+
+  return (
+    existingWallet ?? {
+      userId,
+      balance: 0,
+      totalAdded: 0,
+      totalSpent: 0,
+    }
+  );
 }
 
-export async function upsertWallet(wallet: Wallet): Promise<void> {
-  const wallets = await getList<Wallet>(KEYS.WALLETS);
-  const idx = wallets.findIndex((w) => w.userId === wallet.userId);
+export async function upsertWallet(
+  wallet: Wallet
+): Promise<void> {
+  const wallets = await getList<Wallet>(
+    KEYS.WALLETS
+  );
 
-  if (idx >= 0) {
-    wallets[idx] = wallet;
+  const existingIndex = wallets.findIndex(
+    (item) => item.userId === wallet.userId
+  );
+
+  if (existingIndex >= 0) {
+    wallets[existingIndex] = wallet;
   } else {
     wallets.push(wallet);
   }
@@ -225,35 +586,65 @@ export async function upsertWallet(wallet: Wallet): Promise<void> {
   await setList(KEYS.WALLETS, wallets);
 }
 
-export async function getAllWallets(): Promise<Wallet[]> {
+export async function getAllWallets(): Promise<
+  Wallet[]
+> {
   return getList<Wallet>(KEYS.WALLETS);
 }
 
-export async function getTransactions(userId: string): Promise<Transaction[]> {
-  const all = await getList<Transaction>(KEYS.TRANSACTIONS);
+/* -------------------------------------------------------------------------- */
+/* Transactions — temporary AsyncStorage implementation                        */
+/* -------------------------------------------------------------------------- */
 
-  return all
-    .filter((t) => t.userId === userId)
-    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+export async function getTransactions(
+  userId: string
+): Promise<Transaction[]> {
+  const transactions =
+    await getList<Transaction>(
+      KEYS.TRANSACTIONS
+    );
+
+  return transactions
+    .filter(
+      (transaction) =>
+        transaction.userId === userId
+    )
+    .sort(
+      (a, b) =>
+        new Date(b.timestamp).getTime() -
+        new Date(a.timestamp).getTime()
+    );
 }
 
-export async function getAllTransactions(): Promise<Transaction[]> {
-  return getList<Transaction>(KEYS.TRANSACTIONS);
+export async function getAllTransactions(): Promise<
+  Transaction[]
+> {
+  return getList<Transaction>(
+    KEYS.TRANSACTIONS
+  );
 }
 
 export async function createTransaction(
-  data: Omit<Transaction, "id" | "timestamp">
+  data: Omit<
+    Transaction,
+    "id" | "timestamp"
+  >
 ): Promise<Transaction> {
-  const all = await getList<Transaction>(KEYS.TRANSACTIONS);
+  const transactions =
+    await getAllTransactions();
 
-  const tx: Transaction = {
+  const transaction: Transaction = {
     ...data,
-    id: genId(),
+    id: generateId(),
     timestamp: new Date().toISOString(),
   };
 
-  await setList(KEYS.TRANSACTIONS, [...all, tx]);
-  return tx;
+  await setList(
+    KEYS.TRANSACTIONS,
+    [...transactions, transaction]
+  );
+
+  return transaction;
 }
 
 export async function addFunds(
@@ -261,12 +652,19 @@ export async function addFunds(
   amount: number,
   description: string
 ): Promise<void> {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw new Error(
+      "Top-up amount must be greater than zero."
+    );
+  }
+
   const wallet = await getWallet(userId);
 
   await upsertWallet({
     ...wallet,
     balance: wallet.balance + amount,
-    totalAdded: wallet.totalAdded + amount,
+    totalAdded:
+      wallet.totalAdded + amount,
   });
 
   await createTransaction({
@@ -282,14 +680,21 @@ export async function deductFunds(
   amount: number,
   description: string
 ): Promise<boolean> {
+  if (!Number.isFinite(amount) || amount < 0) {
+    return false;
+  }
+
   const wallet = await getWallet(userId);
 
-  if (wallet.balance < amount) return false;
+  if (wallet.balance < amount) {
+    return false;
+  }
 
   await upsertWallet({
     ...wallet,
     balance: wallet.balance - amount,
-    totalSpent: wallet.totalSpent + amount,
+    totalSpent:
+      wallet.totalSpent + amount,
   });
 
   await createTransaction({

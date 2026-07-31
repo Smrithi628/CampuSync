@@ -1,15 +1,15 @@
 {
   "extends": "expo/tsconfig.base",
   "compilerOptions": {
-    "incremental": true,
-    "tsBuildInfoFile": ".tsbuildinfo",
-    "baseUrl": ".",
-    "strict": true,
-    "paths": {
-      "@/*": [
-        "./*"
-      ]
-    }
+      "incremental": true,
+      "tsBuildInfoFile": ".tsbuildinfo",
+      "baseUrl": ".",
+      "strict": true,
+      "paths": {
+        "@/*": [
+          "./*"
+        ],
+      }
   },
   "include": [
     "**/*.ts",

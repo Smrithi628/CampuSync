@@ -28,7 +28,8 @@ export default function StreamCard({ stream, eventCount, onPress }: Props) {
   const colors = useColors();
   const scale = useSharedValue(1);
   const meta = STREAM_META[stream] ?? { icon: "school", colorKey: "primary" };
-  const streamColor = (colors as Record<string, string>)[meta.colorKey] ?? colors.primary;
+  const possibleColor = colors[meta.colorKey as keyof typeof colors];
+  const streamColor = typeof possibleColor === "string" ? possibleColor : colors.primary;
 
   const animStyle = useAnimatedStyle(() => ({
     transform: [{ scale: scale.value }],
